@@ -1751,6 +1751,90 @@ def _js_member_assignment_target(left, source: bytes):
                 return ("prototype", inner_obj_name, member_name)
     return None
 
+# jest/mocha/jasmine test-registration calls: the unit's identity is a
+# string-literal call ARGUMENT ("does the thing"), not an identifier bound
+# anywhere in the source -- unlike every other branch in this function
+# (and every other node type graphify names elsewhere), which resolve a
+# name from a declaration, variable, or field identifier. Without a
+# dedicated check, `it("name", () => {})` never gets a node at all: no
+# identifier exists anywhere in it for the general name-resolution rule to
+# find (#2330).
+_JS_TEST_CALL_NAMES = frozenset({
+    "it", "test", "describe", "beforeEach", "afterEach", "beforeAll", "afterAll",
+})
+
+def _js_test_call_base_name(callee, source: bytes) -> str | None:
+    """Root identifier of a test-registration call's callee, resolving
+    `it.skip(...)`/`test.only(...)`/`describe.each([...])(...)` member/call
+    forms back to their base name (`it`/`test`/`describe`) the same way a
+    plain `it(...)` call already resolves."""
+    if callee is None:
+        return None
+    if callee.type == "identifier":
+        return _read_text(callee, source)
+    if callee.type == "member_expression":
+        obj = callee.child_by_field_name("object")
+        return _js_test_call_base_name(obj, source) if obj is not None else None
+    if callee.type == "call_expression":
+        # `test.each([...])("name", cb)` -- .each(...) is itself a call whose
+        # own callee is `test.each`; recurse through it to reach `test`.
+        return _js_test_call_base_name(callee.child_by_field_name("function"), source)
+    return None
+
+def _js_try_emit_test_call(stmt, source: bytes, stem: str, file_nid: str,
+                            add_node_fn, add_edge_fn,
+                            callable_def_nids: set | None,
+                            local_bound_names: dict | None,
+                            function_bodies: list) -> bool:
+    """If `stmt` (an expression_statement) is a jest/mocha/jasmine
+    test-registration call, emit a node for it and recurse into its own
+    callback body to catch further nested calls -- real jest code routinely
+    nests `describe` 2-3 levels deep with the actual `it`/`test` cases living
+    inside, not at module level. Function bodies are otherwise opaque to the
+    generic node-emission walk (#1077, prevents phantom nodes for ordinary
+    locals), so without this explicit recursion only a rare flat/unnested
+    style of jest code would ever get a node -- the common nested style
+    would still be invisible. Returns True if a node was emitted."""
+    call = next((c for c in stmt.children if c.type == "call_expression"), None)
+    if call is None:
+        return False
+    callee_name = _js_test_call_base_name(call.child_by_field_name("function"), source)
+    if callee_name not in _JS_TEST_CALL_NAMES:
+        return False
+    args_node = call.child_by_field_name("arguments")
+    arg_children = [c for c in args_node.children if c.is_named] if args_node else []
+    if not (
+        len(arg_children) >= 2
+        and arg_children[0].type == "string"
+        and arg_children[-1].type in _JS_FUNCTION_VALUE_TYPES
+    ):
+        return False
+    test_name = _read_text(arg_children[0], source).strip("'\"` ")
+    if not test_name:
+        return False
+    line = stmt.start_point[0] + 1
+    # Line number disambiguates same-named tests in different describe()
+    # blocks in one file -- a name-only id would silently drop every
+    # duplicate via add_node's seen_ids dedup.
+    nid = _make_id(stem, test_name, f"L{line}")
+    add_node_fn(nid, test_name, line)
+    add_edge_fn(file_nid, nid, "contains", line)
+    if callable_def_nids is not None:
+        callable_def_nids.add(nid)
+    callback = arg_children[-1]
+    if local_bound_names is not None:
+        local_bound_names[nid] = _js_local_bound_names(callback, source)
+    body = callback.child_by_field_name("body")
+    if body:
+        function_bodies.append((nid, body))
+        for child in body.children:
+            if child.type == "expression_statement":
+                _js_try_emit_test_call(
+                    child, source, stem, file_nid, add_node_fn, add_edge_fn,
+                    callable_def_nids, local_bound_names, function_bodies,
+                )
+    return True
+
 def _js_extra_walk(node, source: bytes, file_nid: str, stem: str, str_path: str,
                    nodes: list, edges: list, seen_ids: set, function_bodies: list,
                    parent_class_nid: str | None, add_node_fn, add_edge_fn,
@@ -1795,6 +1879,18 @@ def _js_extra_walk(node, source: bytes, file_nid: str, stem: str, str_path: str,
                         if body:
                             function_bodies.append((nid, body))
                         return True
+
+        # jest/mocha/jasmine test-registration calls, as a bare (non-assigned)
+        # call statement: `it("name", () => {})`, `test("name", () => {})`,
+        # `describe("name", () => {})`, `it.skip(...)`, `test.each([...])(...)`,
+        # lifecycle hooks. See _JS_TEST_CALL_NAMES above -- the callback's
+        # identity is the string-literal first argument, not an identifier,
+        # so this cannot reuse the assignment-based branch above.
+        if assign is None and _js_try_emit_test_call(
+            node, source, stem, file_nid, add_node_fn, add_edge_fn,
+            callable_def_nids, local_bound_names, function_bodies,
+        ):
+            return True
 
     # Class fields whose value is a function:
     #   class C { handler = () => {} }   → method handler() owned by C
